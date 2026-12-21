@@ -1,0 +1,16 @@
+# Build output
+bin/
+obj/
+
+# Local plugin runtime files
+config/
+diagnostics/
+
+# IDE
+.vs/
+*.user
+*.suo
+
+# OS
+.DS_Store
+Thumbs.db
