@@ -53,7 +53,12 @@ var tests = new (string Name, Action Body)[]
     ("a ladder merged from two mod families is gone", MergedShieldRechargeDelayLadderIsGone),
     ("tower shields do not get energy shield mods", TowerShieldsDoNotGetEnergyShieldMods),
     ("a retired jewel record stays unknown", RetiredJewelRecordStaysUnknown),
-    ("a transformed glove mod keeps its own rule", TransformedGloveModKeepsItsOwnRule)
+    ("a transformed glove mod keeps its own rule", TransformedGloveModKeepsItsOwnRule),
+    ("Well label markup is stripped before matching", WellLabelMarkupIsStripped),
+    ("quiver option texts resolve for a quiver item", QuiverOptionTextsResolve),
+    ("quiver option texts stay unknown without item context", QuiverOptionTextsNeedItemContext),
+    ("quiver and crossbow projectile close-range options stay class-specific", ProjectileCloseRangeIsClassSpecific),
+    ("bow class does not borrow quiver bow-skill or projectile mods", BowDoesNotBorrowQuiverMods)
 };
 
 int failures = 0;
@@ -586,6 +591,77 @@ static void TransformedGloveModKeepsItsOwnRule()
     AssertKnown(result);
     AssertEqual(13d, result.CurrentTier?.Min, "transformed glove attack speed minimum");
     AssertEqual(17d, result.CurrentTier?.Max, "transformed glove attack speed maximum");
+}
+
+static void WellLabelMarkupIsStripped()
+{
+    AssertEqual(
+        "Adds 9 to 17 Cold damage to Attacks",
+        LabelText.StripMarkup("Adds 9 to 17 [Cold] damage to [Attack|Attacks]"),
+        "stripped [Cold] and [Attack|Attacks] markup");
+    AssertEqual(
+        "Projectiles deal 30% increased Damage with Hits against Enemies within 2m",
+        LabelText.StripMarkup("[Projectile|Projectiles] deal 30% increased Damage with Hits against Enemies within 2m"),
+        "stripped [Projectile|Projectiles] markup");
+    AssertEqual(
+        "38% increased Damage with Bow Skills",
+        LabelText.StripMarkup("38% increased Damage with Bow Skills"),
+        "plain option text is unchanged");
+}
+
+static void QuiverOptionTextsResolve()
+{
+    var resolver = CreateResolver();
+    var quiver = Item("Quiver", 80, "Test Quiver");
+
+    var bowSkills = resolver.Resolve(quiver, "38% increased Damage with Bow Skills");
+    AssertKnown(bowSkills);
+    AssertEqual("repoe_item_quiver_damagewithbowskills_prefix_damage_with_bow_skills_damage_bow_skills", bowSkills.RuleId, "quiver bow-skills rule id");
+    AssertEqual(2, bowSkills.CurrentTier?.Tier, "quiver bow-skills tier for 38%");
+
+    var cold = resolver.Resolve(quiver, LabelText.StripMarkup("Adds 9 to 17 [Cold] damage to [Attack|Attacks]"));
+    AssertKnown(cold);
+    AssertEqual("repoe_item_quiver_colddamage_prefix_attack_maximum_added_cold_damage_attack_minimum_added_cold_damage_adds_cold_damage_attacks", cold.RuleId, "quiver cold damage rule id");
+    AssertEqual(4, cold.CurrentTier?.Tier, "quiver cold damage tier for 9 to 17");
+
+    var projectile = resolver.Resolve(quiver, LabelText.StripMarkup("[Projectile|Projectiles] deal 30% increased Damage with Hits against Enemies within 2m"));
+    AssertKnown(projectile);
+    AssertEqual("repoe_desecrated_AbyssModQuiverAmanamuPrefixProjectileDamageCloseRange", projectile.RuleId, "quiver close-range projectile rule id");
+    AssertEqual(1, projectile.CurrentTier?.Tier, "quiver close-range projectile tier for 30%");
+}
+
+static void QuiverOptionTextsNeedItemContext()
+{
+    var resolver = CreateResolver();
+    var bowSkills = resolver.Resolve(null, "38% increased Damage with Bow Skills");
+    AssertFalse(bowSkills.Known, "quiver bow-skills option should stay unknown without item context");
+    AssertContains(bowSkills.Detail, "missing Well item class context", "missing context reason");
+}
+
+static void ProjectileCloseRangeIsClassSpecific()
+{
+    var resolver = CreateResolver();
+    const string text = "Projectiles deal 30% increased Damage with Hits against Enemies within 2m";
+
+    var quiver = resolver.Resolve(Item("Quiver", 80), text);
+    AssertKnown(quiver);
+    AssertEqual("repoe_desecrated_AbyssModQuiverAmanamuPrefixProjectileDamageCloseRange", quiver.RuleId, "quiver close-range projectile rule id");
+
+    var crossbow = resolver.Resolve(Item("Crossbow", 80), "Projectiles deal 100% increased Damage with Hits against Enemies within 2m");
+    AssertKnown(crossbow);
+    AssertEqual("repoe_desecrated_AbyssModCrossbowKurgalPrefixProjectileDamageCloseRange", crossbow.RuleId, "crossbow close-range projectile rule id");
+}
+
+static void BowDoesNotBorrowQuiverMods()
+{
+    var resolver = CreateResolver();
+    var bow = Item("Bow", 80);
+
+    var bowSkills = resolver.Resolve(bow, "38% increased Damage with Bow Skills");
+    AssertFalse(bowSkills.Known, "the bow-skills ladder is a quiver mod, not a bow mod");
+
+    var projectile = resolver.Resolve(bow, "Projectiles deal 30% increased Damage with Hits against Enemies within 2m");
+    AssertFalse(projectile.Known, "the close-range projectile ladder is quiver/crossbow, not bow");
 }
 
 static void AssertKnown(WellOfSoulsTierResult result)

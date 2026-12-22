@@ -125,7 +125,7 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
     };
     private static readonly string[] WellKnownItemClasses =
     [
-        "Body Armour", "Helmet", "Gloves", "Boots", "Shield", "Buckler", "Quiver", "Focus", "Belt", "Ring", "Amulet",
+        "Body Armour", "Helmet", "Gloves", "Boots", "Shield", "Buckler", "TowerShield", "CrestShield", "Targe", "Quiver", "Focus", "Belt", "Ring", "Amulet",
         "Two Hand Mace", "One Hand Mace", "Two Hand Axe", "One Hand Axe", "Two Hand Sword", "One Hand Sword",
         "Quarterstaff", "Warstaff", "Crossbow", "Bow", "Spear", "Flail", "Sceptre", "Wand", "Staff", "Dagger", "Claw", "Talisman", "Jewel"
     ];
@@ -812,7 +812,15 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
 
     private void LoadData()
     {
-        _resolver.Load(DllDirectory);
+        string dataDirectory = ResolvePluginDirectory();
+        _resolver.Load(dataDirectory);
+        if (_resolver.LoadStatus.StartsWith("missing", StringComparison.OrdinalIgnoreCase))
+        {
+            string fallback = Path.GetFullPath(DllDirectory);
+            if (!string.Equals(fallback, dataDirectory, StringComparison.OrdinalIgnoreCase))
+                _resolver.Load(fallback);
+        }
+
         Settings.LastStatus = _resolver.LoadStatus;
         _options = [];
         _drawInfos = [];
@@ -828,6 +836,35 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
         _consecutiveSoftRebinds = 0;
         ClearStaleChoiceUiNotice();
         _outsideWellIdle = false;
+    }
+
+    /// <summary>
+    ///     Directory that contains the plugin DLL and its data folder. DllDirectory is a
+    ///     relative path ("Plugins\WellWise") that only works when the process CWD is the
+    ///     game directory; the assembly location is always the real deployed folder.
+    /// </summary>
+    private string ResolvePluginDirectory()
+    {
+        try
+        {
+            string assemblyLocation = typeof(WellWiseCore).Assembly.Location;
+            if (!string.IsNullOrWhiteSpace(assemblyLocation))
+            {
+                string? directory = Path.GetDirectoryName(assemblyLocation);
+                if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
+                    return directory;
+            }
+        }
+        catch { }
+
+        try
+        {
+            return Path.GetFullPath(DllDirectory);
+        }
+        catch
+        {
+            return DllDirectory;
+        }
     }
 
     private void ExportDiagnosticReport()
@@ -898,6 +935,7 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
             AppendWellStateReport(report, "Cached overlay state", cachedState, _itemContext, _drawInfos);
 
             AppendCandidateRootReport(report);
+            AppendItemProbeReport(report);
 
             File.WriteAllText(reportPath, report.ToString(), Encoding.UTF8);
             Settings.LastOptions = $"Diagnostic report saved: {reportPath}";
@@ -952,6 +990,246 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
         }
 
         report.AppendLine();
+    }
+
+    private void AppendItemProbeReport(StringBuilder report)
+    {
+        report.AppendLine("[Item probe]");
+        try
+        {
+            var mouse = Core.States.InGameStateObject.MouseOverEntity;
+            report.AppendLine($"MouseOverEntity: address={(mouse == null ? "null" : $"0x{mouse.Address.ToInt64():X}")} valid={mouse?.IsValid} path={mouse?.Path}");
+            if (mouse != null && mouse.Address != IntPtr.Zero)
+            {
+                if (ItemMemoryProbe.TryProbeItemEntity(mouse.Address, includeHex: false, out var mouseProbe) && mouseProbe != null)
+                    AppendEntityProbeReport(report, "  mouse", mouseProbe);
+                else
+                    report.AppendLine("  mouse probe: failed");
+            }
+
+            var hits = FindWellElements(12, 80);
+            var roots = FindCandidateRoots(hits).Take(6).ToList();
+            UiNode? root = null;
+            foreach (var candidate in roots)
+            {
+                var state = TryReadWellStateFromRoot(candidate);
+                if (state != null && state.Options.Count >= 3)
+                {
+                    root = candidate;
+                    break;
+                }
+            }
+
+            root ??= roots.FirstOrDefault();
+            if (root == null)
+            {
+                report.AppendLine("Well root: none");
+                report.AppendLine();
+                return;
+            }
+
+            report.AppendLine($"Well root: {FormatElement(root)}");
+            var chainNames = new[] { "3,7,0", "3,7", "3", "7", "root" };
+            var chainNodes = new[]
+            {
+                FollowChildChain(root, [3, 7, 0]),
+                FollowChildChain(root, [3, 7]),
+                FollowChildChain(root, [3]),
+                FollowChildChain(root, [7]),
+                root
+            };
+
+            for (int i = 0; i < chainNodes.Length; i++)
+            {
+                var node = chainNodes[i];
+                if (node == null || node.Address == 0)
+                {
+                    report.AppendLine($"  Chain [{chainNames[i]}]: missing");
+                    continue;
+                }
+
+                report.AppendLine($"  Chain [{chainNames[i]}]: {FormatElement(node)}");
+                var qwords = new List<string>();
+                for (int offset = 0x4A0; offset <= 0x540; offset += 8)
+                {
+                    if (ItemMemoryProbe.TryReadPtr(new IntPtr(node.Address + offset), out var qword) && qword != IntPtr.Zero)
+                        qwords.Add($"+0x{offset:X3}=0x{qword.ToInt64():X}");
+                }
+
+                report.AppendLine($"    qwords 0x4A0..0x540: {(qwords.Count == 0 ? "(none)" : string.Join(" ", qwords))}");
+
+                var validHits = new List<string>();
+                for (int offset = 0x400; offset <= 0x600; offset += 8)
+                {
+                    if (!ItemMemoryProbe.TryReadPtr(new IntPtr(node.Address + offset), out var pointer) || pointer == IntPtr.Zero)
+                        continue;
+
+                    long pointerValue = pointer.ToInt64();
+                    if (pointerValue < 0x10000 || pointerValue > 0x7FFFFFFFFFFF)
+                        continue;
+
+                    if (!ItemMemoryProbe.TryValidateItemAddress(pointer, out string itemPath, out _))
+                        continue;
+
+                    validHits.Add($"+0x{offset:X3}->0x{pointerValue:X} {itemPath}");
+                    if (ItemMemoryProbe.TryProbeItemEntity(pointer, includeHex: true, out var probe) && probe != null)
+                        AppendEntityProbeReport(report, $"    item@{offset:X3}", probe);
+                }
+
+                report.AppendLine($"    full-scan 0x400..0x600 item hits: {(validHits.Count == 0 ? "(none)" : string.Join("; ", validHits))}");
+            }
+
+            var subtreeHits = new List<string>();
+            var queue = new Queue<(UiNode Node, string Path, int Depth)>();
+            queue.Enqueue((root, "root", 0));
+            int visited = 0;
+            while (queue.Count > 0 && visited++ < 400)
+            {
+                var (node, path, depth) = queue.Dequeue();
+                foreach (int offset in new[] { ItemMemoryProbe.UiElementItemOffset, ItemMemoryProbe.UiElementItemOffsetAlt })
+                {
+                    if (!ItemMemoryProbe.TryReadPtr(new IntPtr(node.Address + offset), out var pointer) || pointer == IntPtr.Zero)
+                        continue;
+
+                    if (!ItemMemoryProbe.TryValidateItemAddress(pointer, out string itemPath, out _))
+                        continue;
+
+                    subtreeHits.Add($"{path}+0x{offset:X3}->0x{pointer.ToInt64():X} {itemPath}");
+                    if (ItemMemoryProbe.TryProbeItemEntity(pointer, includeHex: true, out var probe) && probe != null)
+                        AppendEntityProbeReport(report, $"    subtree {path}+0x{offset:X3}", probe);
+                }
+
+                if (depth >= 8)
+                    continue;
+
+                try
+                {
+                    int index = 0;
+                    foreach (var child in node.Children)
+                    {
+                        queue.Enqueue((child, $"{path}.children[{index}]", depth + 1));
+                        index++;
+                    }
+                }
+                catch { }
+            }
+
+            report.AppendLine($"  Subtree +0x4E0/+0x4F8 item hits: {(subtreeHits.Count == 0 ? "(none)" : string.Join("; ", subtreeHits))}");
+
+            report.AppendLine("  Root text dump (visible, then hidden):");
+            int textCount = 0;
+            AppendRootTextDump(report, root, visibleOnly: true, ref textCount, maxLines: 80);
+            textCount = 0;
+            AppendRootTextDump(report, root, visibleOnly: false, ref textCount, maxLines: 80);
+
+            report.AppendLine("  Screen text hits (Item Level / Item Class / Requires Level):");
+            int screenHits = 0;
+            foreach (var (name, searchRoot) in GetWellSearchRoots())
+            {
+                if (searchRoot == null || searchRoot.Address == 0)
+                    continue;
+
+                CollectScreenItemText(report, searchRoot, name, 0, ref screenHits, maxHits: 40);
+            }
+
+            if (screenHits == 0)
+                report.AppendLine("    (none)");
+        }
+        catch (Exception ex)
+        {
+            report.AppendLine($"Item probe failed: {ex}");
+        }
+
+        report.AppendLine();
+    }
+
+    private static void AppendEntityProbeReport(StringBuilder report, string label, ItemMemoryProbe.EntityProbeResult probe)
+    {
+        report.AppendLine($"    {label}: address=0x{probe.Address.ToInt64():X} path={probe.Path}");
+        report.AppendLine($"      Base: has={probe.HasBaseComponent} baseItemName='{probe.BaseItemName}' internalName='{probe.InternalName}'");
+        report.AppendLine($"      Mods: has={probe.HasModsComponent} itemLevel@0x240={probe.ItemLevel} rarity@0x94={probe.Rarity}");
+        report.AppendLine($"      Components: {probe.ComponentNames}");
+        if (!string.IsNullOrWhiteSpace(probe.ModsHex))
+            report.AppendLine($"      Mods hex 0x000..0x280:{probe.ModsHex}");
+    }
+
+    private static void AppendRootTextDump(StringBuilder report, UiNode root, bool visibleOnly, ref int count, int maxLines)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int written = 0;
+        Dump(root, "root", 0);
+        count += written;
+
+        void Dump(UiNode node, string path, int depth)
+        {
+            if (depth > 12 || written >= maxLines)
+                return;
+
+            if (SafeVisible(node) == visibleOnly)
+            {
+                string text = NormalizeWhitespace(node.Text);
+                if (!string.IsNullOrWhiteSpace(text) && seen.Add(text))
+                {
+                    written++;
+                    report.AppendLine($"    [{(visibleOnly ? "vis" : "hid")}] {path} | {TrimForReport(text, 180)}");
+                    if (written >= maxLines)
+                        return;
+                }
+            }
+
+            if (depth == 12)
+                return;
+
+            try
+            {
+                int index = 0;
+                foreach (var child in node.Children)
+                {
+                    Dump(child, $"{path}.{index}", depth + 1);
+                    if (written >= maxLines)
+                        return;
+                    index++;
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void CollectScreenItemText(StringBuilder report, UiNode node, string path, int depth, ref int hits, int maxHits)
+    {
+        if (depth > 14 || hits >= maxHits)
+            return;
+
+        if (SafeVisible(node))
+        {
+            string text = NormalizeWhitespace(node.Text);
+            if (!string.IsNullOrWhiteSpace(text) &&
+                (text.Contains("Item Level", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("Item Class", StringComparison.OrdinalIgnoreCase) ||
+                 text.Contains("Requires Level", StringComparison.OrdinalIgnoreCase)))
+            {
+                hits++;
+                report.AppendLine($"    {path} | {FormatElement(node)} | {TrimForReport(text, 200)}");
+                if (hits >= maxHits)
+                    return;
+            }
+        }
+
+        if (depth == 14)
+            return;
+
+        try
+        {
+            int index = 0;
+            foreach (var child in node.Children)
+            {
+                CollectScreenItemText(report, child, $"{path}.{index}", depth + 1, ref hits, maxHits);
+                if (hits >= maxHits)
+                    return;
+                index++;
+            }
+        }
+        catch { }
     }
 
     private void AppendCandidateRootButtonTextProbe(StringBuilder report, UiNode root)
@@ -1542,7 +1820,7 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
             if (updateCache && IsVisibleWellAnchorState(bestState))
                 _cachedWellRoot = best.Root;
 
-            return AttachAvailableWellContext(bestState);
+            return AttachAvailableWellContext(bestState, best.Root);
 
             void TryAddCandidateRoot(UiNode? root, string source)
             {
@@ -1722,10 +2000,30 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
     private static bool HasPartialOptions(WellState state)
         => state.Options.Count is > 0 and < 3;
 
-    private WellState AttachAvailableWellContext(WellState state)
+    private WellState AttachAvailableWellContext(WellState state, UiNode? root)
     {
-        if (state.ItemContext != null || state.Options.Count == 0)
+        if (state.Options.Count == 0 && state.ItemContext == null)
             return state;
+
+        if (state.ItemContext != null)
+        {
+            if (state.ItemContext.ItemLevel <= 0 &&
+                TryReadVisibleTooltipItemContext(out var tooltip) &&
+                tooltip != null && tooltip.ItemLevel > 0)
+            {
+                return state with { ItemContext = MergeItemContexts(state.ItemContext, tooltip) };
+            }
+
+            return state;
+        }
+
+        // The slot element probe failed or the item has no slot pointer; fall back to the
+        // hovered item entity while the cursor is over the Well window.
+        if (root != null && TryBuildItemContextFromMouseOver(root, out var mouseContext) && mouseContext != null)
+            return state with { ItemContext = mouseContext };
+
+        if (TryReadVisibleTooltipItemContext(out var screenTooltip) && HasItemIdentity(screenTooltip))
+            return state with { ItemContext = screenTooltip };
 
         if (_itemContext != null && DateTime.UtcNow <= _activeWellTransitionUntil)
             return state with { ItemContext = _itemContext };
@@ -1821,7 +2119,351 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
     }
 
     private static ItemSnapshot? BuildWellItemContext(UiNode root)
-        => BuildWellItemContext(CollectVisibleTextBlocks(root, 12, 420));
+    {
+        // The item slot carries the real item entity in memory; this is the equivalent of the
+        // typed Well window's Item entity and works even when no item description is shown.
+        var entityContext = BuildWellItemContextFromSlot(root);
+        var textContext = BuildWellItemContext(CollectVisibleTextBlocks(root, 12, 420));
+        if (entityContext != null)
+            return MergeItemContexts(entityContext, textContext);
+
+        if (textContext != null && HasItemIdentity(textContext))
+            return textContext;
+
+        return textContext;
+    }
+
+    private static bool HasItemIdentity(ItemSnapshot? item)
+        => item != null &&
+           (!string.IsNullOrWhiteSpace(item.ClassName) ||
+            !string.IsNullOrWhiteSpace(item.BaseName) ||
+            !string.IsNullOrWhiteSpace(item.UniqueName));
+
+    private static bool HasUsableItemContext(ItemSnapshot? item)
+        => item != null &&
+           !string.IsNullOrWhiteSpace(item.ClassName) &&
+           item.ItemLevel > 0;
+
+    private static ItemSnapshot MergeItemContexts(ItemSnapshot primary, ItemSnapshot? secondary)
+    {
+        if (secondary == null)
+            return primary;
+
+        return new ItemSnapshot
+        {
+            Source = FirstNonEmpty(primary.Source, secondary.Source),
+            BaseName = PreferNonEmpty(primary.BaseName, secondary.BaseName),
+            UniqueName = PreferNonEmpty(primary.UniqueName, secondary.UniqueName),
+            ClassName = PreferNonEmpty(primary.ClassName, secondary.ClassName),
+            ItemLevel = primary.ItemLevel > 0 ? primary.ItemLevel : secondary.ItemLevel
+        };
+    }
+
+    private static ItemSnapshot? BuildWellItemContextFromSlot(UiNode root)
+    {
+        try
+        {
+            var candidates = new List<UiNode>();
+            var seen = new HashSet<long>();
+
+            void AddCandidate(UiNode? node)
+            {
+                if (node != null && node.Address != 0 && seen.Add((long)node.Address))
+                    candidates.Add(node);
+            }
+
+            var slot = FollowChildChain(root, [3, 7, 0]);
+            var slotParent = FollowChildChain(root, [3, 7]);
+            var slotGrandParent = FollowChildChain(root, [3]);
+            AddCandidate(slot);
+            AddCandidate(slotParent);
+            AddCandidate(slotGrandParent);
+            AddCandidate(FollowChildChain(root, [7]));
+            AddCandidate(root);
+
+            // Also look at a small neighbourhood under the slot parent in case the item frame
+            // is nested one level deeper.
+            if (slotParent != null)
+            {
+                var queue = new Queue<(UiNode Node, int Depth)>();
+                queue.Enqueue((slotParent, 0));
+                int visited = 0;
+                while (queue.Count > 0 && visited++ < 60)
+                {
+                    var (node, depth) = queue.Dequeue();
+                    AddCandidate(node);
+                    if (depth >= 3)
+                        continue;
+
+                    try
+                    {
+                        foreach (var child in node.Children)
+                            queue.Enqueue((child, depth + 1));
+                    }
+                    catch { }
+                }
+            }
+
+            ItemSnapshot? partial = null;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var node = candidates[i];
+                bool fullScan = ReferenceEquals(node, slot) || ReferenceEquals(node, slotParent);
+
+                foreach (int offset in SlotProbeOffsets(fullScan))
+                {
+                    if (!ItemMemoryProbe.TryReadPtr(new IntPtr(node.Address + offset), out var pointer) ||
+                        pointer == IntPtr.Zero)
+                    {
+                        continue;
+                    }
+
+                    if (!ItemMemoryProbe.TryValidateItemAddress(pointer, out _, out _))
+                        continue;
+
+                    if (!ItemMemoryProbe.TryProbeItemEntity(pointer, includeHex: false, out var probe) || probe == null)
+                        continue;
+
+                    var snapshot = BuildItemSnapshotFromProbe(probe, "well-item-slot");
+                    if (HasUsableItemContext(snapshot))
+                        return snapshot;
+
+                    if (HasItemIdentity(snapshot))
+                        partial ??= snapshot;
+                }
+            }
+
+            return partial;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IEnumerable<int> SlotProbeOffsets(bool fullScan)
+    {
+        yield return ItemMemoryProbe.UiElementItemOffset;
+        yield return ItemMemoryProbe.UiElementItemOffsetAlt;
+        yield return 0x4D0;
+        yield return 0x4D8;
+        yield return 0x4E8;
+        yield return 0x4F0;
+        yield return 0x500;
+        yield return 0x508;
+        yield return 0x510;
+        yield return 0x4C8;
+        yield return 0x4B8;
+        yield return 0x4A8;
+
+        if (!fullScan)
+            yield break;
+
+        for (int offset = 0x400; offset <= 0x600; offset += 8)
+        {
+            if (offset is 0x4E0 or 0x4F8 or 0x4D0 or 0x4D8 or 0x4E8 or 0x4F0 or 0x500 or 0x508 or 0x510 or 0x4C8 or 0x4B8 or 0x4A8)
+                continue;
+            yield return offset;
+        }
+    }
+
+    private static ItemSnapshot BuildItemSnapshotFromProbe(ItemMemoryProbe.EntityProbeResult probe, string source)
+    {
+        string baseName = probe.BaseItemName ?? string.Empty;
+        string className = InferItemClassFromMetadataPath(probe.Path);
+        if (string.IsNullOrWhiteSpace(className))
+            className = InferItemClassFromBaseName(baseName);
+        if (string.IsNullOrWhiteSpace(className) && !string.IsNullOrWhiteSpace(probe.InternalName))
+            className = InferItemClassFromBaseName(probe.InternalName);
+
+        return new ItemSnapshot
+        {
+            Source = source,
+            BaseName = baseName,
+            ClassName = className,
+            ItemLevel = probe.ItemLevel
+        };
+    }
+
+    private static string InferItemClassFromMetadataPath(string? metadataPath)
+    {
+        if (string.IsNullOrWhiteSpace(metadataPath))
+            return string.Empty;
+
+        string normalized = metadataPath.Replace('\\', '/');
+        var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string segment = segments[i];
+            string mapped = segment switch
+            {
+                "Quivers" => "Quiver",
+                "Rings" => "Ring",
+                "Amulets" => "Amulet",
+                "Belts" => "Belt",
+                "BodyArmours" => "Body Armour",
+                "Helmets" => "Helmet",
+                "Gloves" => "Gloves",
+                "Boots" => "Boots",
+                "Foci" => "Focus",
+                "Bows" => "Bow",
+                "Crossbows" => "Crossbow",
+                "Wands" => "Wand",
+                "Sceptres" => "Sceptre",
+                "Daggers" => "Dagger",
+                "Claws" => "Claw",
+                "Staves" => "Staff",
+                "Warstaves" => "Warstaff",
+                "OneHandSwords" => "One Hand Sword",
+                "TwoHandSwords" => "Two Hand Sword",
+                "OneHandAxes" => "One Hand Axe",
+                "TwoHandAxes" => "Two Hand Axe",
+                "OneHandMaces" => "One Hand Mace",
+                "TwoHandMaces" => "Two Hand Mace",
+                "Spears" => "Spear",
+                "Flails" => "Flail",
+                "Talismans" => "Talisman",
+                "Jewels" => "Jewel",
+                "Traps" => "TrapTool",
+                "TrapTools" => "TrapTool",
+                _ => string.Empty
+            };
+            if (!string.IsNullOrWhiteSpace(mapped))
+                return mapped;
+
+            if (segment.Equals("Shields", StringComparison.OrdinalIgnoreCase) ||
+                segment.Equals("Shield", StringComparison.OrdinalIgnoreCase))
+            {
+                string fileName = i + 1 < segments.Length ? segments[i + 1] : string.Empty;
+                if (normalized.Contains("Buckler", StringComparison.OrdinalIgnoreCase))
+                    return "Buckler";
+                if (normalized.Contains("TowerShield", StringComparison.OrdinalIgnoreCase) ||
+                    normalized.Contains("Tower_Shield", StringComparison.OrdinalIgnoreCase))
+                    return "TowerShield";
+                if (normalized.Contains("CrestShield", StringComparison.OrdinalIgnoreCase) ||
+                    normalized.Contains("Crest_Shield", StringComparison.OrdinalIgnoreCase))
+                    return "CrestShield";
+                if (normalized.Contains("Targe", StringComparison.OrdinalIgnoreCase))
+                    return "Targe";
+                _ = fileName;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static bool TryReadVisibleTooltipItemContext(out ItemSnapshot? context)
+    {
+        context = null;
+        try
+        {
+            var blocks = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (_, root) in GetWellSearchRootsStatic())
+            {
+                if (root == null || root.Address == 0)
+                    continue;
+
+                CollectTooltipText(root, 0, ref blocks, seen);
+                if (blocks.Count > 0 && BuildWellItemContext(blocks) is { } partial && HasUsableItemContext(partial))
+                {
+                    context = partial;
+                    return true;
+                }
+            }
+
+            var parsed = BuildWellItemContext(blocks);
+            if (parsed != null && (HasItemIdentity(parsed) || parsed.ItemLevel > 0))
+            {
+                context = parsed;
+                return true;
+            }
+        }
+        catch { }
+
+        return false;
+
+        static void CollectTooltipText(UiNode element, int depth, ref List<string> blocks, HashSet<string> seen)
+        {
+            if (depth > 14 || blocks.Count >= 200)
+                return;
+
+            if (SafeVisible(element))
+            {
+                string text = NormalizeWhitespace(element.Text);
+                if (!string.IsNullOrWhiteSpace(text) &&
+                    (text.Contains("Item Level", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("Item Class", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("Requires Level", StringComparison.OrdinalIgnoreCase)))
+                {
+                    foreach (string line in SplitVisibleTextLines(text))
+                    {
+                        if (seen.Add(line))
+                            blocks.Add(line);
+                    }
+                }
+            }
+
+            if (depth == 14)
+                return;
+
+            try
+            {
+                foreach (var child in element.Children)
+                    CollectTooltipText(child, depth + 1, ref blocks, seen);
+            }
+            catch { }
+        }
+    }
+
+    private static IEnumerable<(string Name, UiNode? UiNode)> GetWellSearchRootsStatic()
+    {
+        var gameUi = Core.States.InGameStateObject.GameUi;
+        var ingameUi = UiNode.FromAddress(gameUi.Address);
+        yield return ("openLeftPanel", UiNode.FromAddress(gameUi.LeftPanel.Address));
+        yield return ("openRightPanel", UiNode.FromAddress(gameUi.RightPanel.Address));
+        yield return ("ingameUi", ingameUi);
+        yield return ("ingameUi.Parent", ingameUi?.Parent);
+    }
+
+    private static bool TryBuildItemContextFromMouseOver(UiNode root, out ItemSnapshot? context)
+    {
+        context = null;
+        try
+        {
+            if (!TryGetRect(root, out var rootRect) || !IsDrawableRect(rootRect))
+                return false;
+
+            var mouse = ImGui.GetIO().MousePos;
+            if (!ExpandRect(rootRect, 24f).Contains(mouse.X, mouse.Y))
+                return false;
+
+            var entity = Core.States.InGameStateObject.MouseOverEntity;
+            if (entity == null || entity.Address == IntPtr.Zero || !entity.IsValid)
+                return false;
+
+            string path = entity.Path ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(path) &&
+                !path.StartsWith("Metadata/Items", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!ItemMemoryProbe.TryProbeItemEntity(entity.Address, includeHex: false, out var probe) || probe == null)
+                return false;
+
+            var snapshot = BuildItemSnapshotFromProbe(probe, "mouse-over-item");
+            if (!HasItemIdentity(snapshot) && snapshot.ItemLevel <= 0)
+                return false;
+
+            context = snapshot;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     
     private ItemSnapshot? BuildWellItemContext()
@@ -2793,9 +3435,17 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
 
     private static (string Text, string RawText) ReadElementText(UiNode element)
     {
-        string value = NormalizeWhitespace(element.Text);
-        return (value, value);
+        string raw = NormalizeWhitespace(element.Text);
+        string text = NormalizeWhitespace(StripLabelMarkup(raw));
+        return (text, raw);
     }
+
+    /// <summary>
+    ///     GameHelper labels keep the game's markup tokens (for example "[Cold]" or
+    ///     "[Attack|Attacks]"). The tier data matches the displayed text, so show the
+    ///     display half of each token.
+    /// </summary>
+    private static string StripLabelMarkup(string value) => LabelText.StripMarkup(value);
 
     private static RectangleF ExpandRect(RectangleF rect, float amount)
         => new(rect.X - amount, rect.Y - amount, rect.Width + amount * 2f, rect.Height + amount * 2f);
@@ -3144,7 +3794,7 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
             if (!string.IsNullOrWhiteSpace(nodeText))
             {
                 AddString(result, "Text", nodeText);
-                AddString(result, "TextNoTags", nodeText);
+                AddString(result, "TextNoTags", StripLabelMarkup(nodeText));
             }
 
             return result;
@@ -3302,9 +3952,17 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
         if (marker >= 0)
             normalized = normalized[..marker];
 
+        const string itemClassPrefix = "Item Class:";
+        if (normalized.StartsWith(itemClassPrefix, StringComparison.OrdinalIgnoreCase))
+            normalized = normalized[itemClassPrefix.Length..].Trim();
+
+        if (normalized.EndsWith(" Item Class", StringComparison.OrdinalIgnoreCase))
+            normalized = normalized[..^" Item Class".Length].Trim();
+
         return WellKnownItemClasses.FirstOrDefault(known =>
             normalized.Equals(known, StringComparison.OrdinalIgnoreCase) ||
-            normalized.StartsWith(known + " ", StringComparison.OrdinalIgnoreCase)) ?? "";
+            normalized.StartsWith(known + " ", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(known + ":", StringComparison.OrdinalIgnoreCase)) ?? "";
     }
 
     private static int TryParseItemLevel(string line)
@@ -3326,8 +3984,12 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
             return "Helmet";
         if (ContainsAnyText(normalized, ["Buckler"]))
             return "Buckler";
-        if (ContainsAnyText(normalized, ["Shield"]))
-            return "Shield";
+        if (ContainsAnyText(normalized, ["Tower Shield", "TowerShield"]))
+            return "TowerShield";
+        if (ContainsAnyText(normalized, ["Crest Shield", "CrestShield"]))
+            return "CrestShield";
+        if (ContainsAnyText(normalized, ["Targe"]))
+            return "Targe";
         if (ContainsAnyText(normalized, ["Quiver"]))
             return "Quiver";
         if (ContainsAnyText(normalized, ["Focus"]))
@@ -3345,7 +4007,7 @@ public sealed class WellWiseCore : PCore<WellWiseSettings>
         if (ContainsAnyText(normalized, ["Warstaff"]))
             return "Warstaff";
         if (ContainsAnyText(normalized, ["Quarterstaff"]))
-            return "Quarterstaff";
+            return "Warstaff";
         if (ContainsAnyText(normalized, ["Crossbow"]))
             return "Crossbow";
         if (ContainsAnyText(normalized, ["Bow"]))

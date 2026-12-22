@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\ItemSnapshot.cs" Link="ItemSnapshot.cs" />
+    <Compile Include="..\..\LabelText.cs" Link="LabelText.cs" />
     <Compile Include="..\..\ItemClassMatcher.cs" Link="ItemClassMatcher.cs" />
     <Compile Include="..\..\WellOfSoulsTierResolver.cs" Link="WellOfSoulsTierResolver.cs" />
   </ItemGroup>
