@@ -1,6 +1,7 @@
 # WellWise (GameHelper port)
 
 WellWise is a GameHelper plugin for Path of Exile 2's Well of Souls. It reads the three revealed Well choices, identifies the item being modified, and draws compact tier/range badges above each choice row.
+All credits goes to devklex for the Exilecore2 Plugin (https://github.com/devklex/WellWise)
 
 This is a port of the ExileCore2 plugin of the same name. It targets the GameHelper fork (`Gamehelper/GameHelper.csproj`) and uses only GameHelper APIs.
 
