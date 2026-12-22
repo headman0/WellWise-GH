@@ -4,6 +4,8 @@
     <Version>1.0.0</Version>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
+    <PluginRepository>https://github.com/headman0/WellWise-GH</PluginRepository>
+    <PluginGameHelperMin>3.0.11</PluginGameHelperMin>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
